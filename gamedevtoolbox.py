@@ -1,93 +1,259 @@
+import ast
+import os
 import sys
 from pathlib import Path
-import subprocess
 
+from PySide6.QtCore import QProcess, QProcessEnvironment, Qt
 from PySide6.QtWidgets import (
     QApplication,
-    QLabel,
     QLineEdit,
-    QListWidget,
-    QPushButton,
-    QVBoxLayout,
+    QSplitter,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QTreeWidgetItemIterator,
     QWidget,
 )
+
+import theme
+
+ROOT_DIR = Path(__file__).resolve().parent
+SCRIPTS_DIR = ROOT_DIR / "Scripts"
+
+
+def script_info(path):
+    """Return (display name, one-line description) for a script file."""
+    name = path.stem.replace("_", " ").title()
+    description = ""
+    try:
+        docstring = ast.get_docstring(ast.parse(path.read_text(encoding="utf-8")))
+        if docstring:
+            description = docstring.strip().splitlines()[0]
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        pass
+    return name, description
+
 
 class Window(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Game Dev Toolbox")
-        self.resize(520, 460)
+        self.resize(620, 640)
+        self.processes = []
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(12)
+        layout = theme.window_layout(self)
 
-        title = QLabel("Game Dev Toolbox")
-        title.setObjectName("title")
-
-        subtitle = QLabel("Choose a utility and run it in the Scripts folder.")
-        subtitle.setObjectName("subtitle")
+        header = theme.Header(
+            "Game Dev Toolbox",
+            "Pick a utility and launch it. Double-click or press Enter to run.",
+        )
 
         self.search_box = QLineEdit()
         self.search_box.setPlaceholderText("Search utilities...")
         self.search_box.setClearButtonEnabled(True)
         self.search_box.textChanged.connect(self.filter_files)
+        self.search_box.returnPressed.connect(self.run_selected_script)
 
-        self.file_list = QListWidget()
-        self.file_list.addItems(self.list_files())
-        self.file_list.itemDoubleClicked.connect(lambda _item: self.run_selected_script())
+        self.file_list = QTreeWidget()
+        self.file_list.setHeaderHidden(True)
+        self.file_list.setWordWrap(True)
+        self.file_list.setIndentation(16)
+        self.file_list.setExpandsOnDoubleClick(False)
+        self.file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.script_count = self.populate(SCRIPTS_DIR, self.file_list.invisibleRootItem())
+        self.file_list.itemActivated.connect(self.on_item_activated)
 
-        run_button = QPushButton("Run")
-        run_button.clicked.connect(self.run_selected_script)
-        run_button.setObjectName("runButton")
+        tools_card = theme.Card("Utilities")
+        tools_card.add(self.search_box)
+        tools_card.add(self.file_list)
 
-        self.status_label = QLabel("Ready")
-        self.status_label.setObjectName("status")
+        self.log = theme.LogView("Script output will appear here.")
+        clear_button = theme.button("Clear", "ghost")
+        clear_button.clicked.connect(self.log.clear)
 
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
-        layout.addWidget(self.search_box)
-        layout.addWidget(self.file_list)
-        layout.addWidget(run_button)
-        layout.addWidget(self.status_label)
+        output_card = theme.Card()
+        output_card.add(theme.row(theme.section_title("Output"), None, clear_button))
+        output_card.add(self.log)
 
-    def list_files(self):
-        scripts_dir = Path(__file__).resolve().parent / "Scripts"
-        return sorted(path.name for path in scripts_dir.iterdir() if path.is_file())
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(theme.SPACING)
+        splitter.addWidget(tools_card)
+        splitter.addWidget(output_card)
+        splitter.setSizes([380, 200])
+
+        self.status_label = theme.StatusLabel(f"{self.script_count} utilities available")
+        self.run_button = theme.button("Run", "primary")
+        self.run_button.clicked.connect(self.run_selected_script)
+
+        layout.addWidget(header)
+        layout.addWidget(splitter, 1)
+        layout.addLayout(theme.row(self.status_label, None, self.run_button))
+
+        first = self.first_visible_script()
+        if first:
+            self.file_list.setCurrentItem(first)
+        self.search_box.setFocus()
+
+    # ---------------------------------------------------------------- list
+
+    def populate(self, directory, parent):
+        """Add the scripts in directory under parent, one dropdown per subfolder.
+
+        Returns the number of scripts added, including those in subfolders.
+        """
+        entries = [p for p in directory.iterdir() if not p.name.startswith(("_", "."))]
+        folders = sorted((p for p in entries if p.is_dir()), key=lambda p: p.name.lower())
+        scripts = sorted(
+            (p for p in entries if p.is_file() and p.suffix == ".py"),
+            key=lambda p: p.name.lower(),
+        )
+
+        count = 0
+        for folder in folders:
+            folder_item = QTreeWidgetItem([folder.name])
+            font = folder_item.font(0)
+            font.setBold(True)
+            folder_item.setFont(0, font)
+            folder_count = self.populate(folder, folder_item)
+            if folder_count:
+                folder_item.setToolTip(0, str(folder.relative_to(SCRIPTS_DIR)))
+                parent.addChild(folder_item)
+                folder_item.setExpanded(True)
+                count += folder_count
+
+        for path in scripts:
+            name, description = script_info(path)
+            item = QTreeWidgetItem([f"{name}\n{description}" if description else name])
+            item.setData(0, Qt.ItemDataRole.UserRole, str(path))
+            item.setToolTip(0, str(path.relative_to(SCRIPTS_DIR)))
+            parent.addChild(item)
+            count += 1
+        return count
+
+    @staticmethod
+    def is_script(item):
+        return item is not None and item.data(0, Qt.ItemDataRole.UserRole) is not None
+
+    def first_visible_script(self):
+        iterator = QTreeWidgetItemIterator(self.file_list)
+        while iterator.value():
+            item = iterator.value()
+            if self.is_script(item) and not item.isHidden() and not self.has_hidden_ancestor(item):
+                return item
+            iterator += 1
+        return None
+
+    @staticmethod
+    def has_hidden_ancestor(item):
+        parent = item.parent()
+        while parent is not None:
+            if parent.isHidden():
+                return True
+            parent = parent.parent()
+        return False
 
     def filter_files(self, text):
         query = text.strip().lower()
-        for index in range(self.file_list.count()):
-            item = self.file_list.item(index)
-            item.setHidden(query not in item.text().lower())
+        self.filter_item(self.file_list.invisibleRootItem(), query)
+
+        current = self.file_list.currentItem()
+        if not self.is_script(current) or current.isHidden() or self.has_hidden_ancestor(current):
+            first = self.first_visible_script()
+            if first:
+                self.file_list.setCurrentItem(first)
+
+    def filter_item(self, parent, query):
+        """Hide non-matching scripts and empty folders. Returns True if anything is visible."""
+        any_visible = False
+        for index in range(parent.childCount()):
+            child = parent.child(index)
+            if self.is_script(child):
+                visible = query in child.text(0).lower() or query in child.toolTip(0).lower()
+            else:
+                folder_matches = bool(query) and query in child.text(0).lower()
+                visible = self.filter_item(child, "" if folder_matches else query)
+                if visible and query:
+                    child.setExpanded(True)
+            child.setHidden(not visible)
+            any_visible = any_visible or visible
+        return any_visible
+
+    def on_item_activated(self, item, _column):
+        if self.is_script(item):
+            self.run_selected_script()
+        else:
+            item.setExpanded(not item.isExpanded())
+
+    # ---------------------------------------------------------------- running
 
     def run_selected_script(self):
-        selected_items = self.file_list.selectedItems()
-        if not selected_items:
-            self.status_label.setText("Select a utility to run.")
+        item = self.file_list.currentItem()
+        if not self.is_script(item) or item.isHidden() or self.has_hidden_ancestor(item):
+            self.status_label.set("warning", "Select a utility to run.")
             return
 
-        item = selected_items[0]
-        path = Path(__file__).resolve().parent / "Scripts" / item.text()
-        self.status_label.setText(f"Running {item.text()}...")
+        path = Path(item.data(0, Qt.ItemDataRole.UserRole))
+        name = item.text(0).splitlines()[0]
 
-        result = subprocess.run(
-            [sys.executable, str(path)],
-            capture_output=True,
-            text=True,
-        )
+        process = QProcess(self)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUNBUFFERED", "1")
+        env.insert("PYTHONPATH", str(ROOT_DIR) + os.pathsep + env.value("PYTHONPATH", ""))
+        process.setProcessEnvironment(env)
+        process.setWorkingDirectory(str(path.parent))
+        process.readyReadStandardOutput.connect(lambda: self.read_output(process, name, "info"))
+        process.readyReadStandardError.connect(lambda: self.read_output(process, name, "error"))
+        process.finished.connect(lambda code, _status: self.on_finished(process, name, code))
+        process.errorOccurred.connect(lambda error: self.on_error(process, name, error))
 
-        print(result.stdout)
-        print(result.stderr)
-        print("Exit code:", result.returncode)
-        if result.returncode == 0:
-            self.status_label.setText(f"{item.text()} completed successfully")
+        self.processes.append(process)
+        process.start(sys.executable, [str(path)])
+        self.log.log(f"Launched {name}")
+        self.update_running_status()
+
+    def read_output(self, process, name, level):
+        if level == "error":
+            data = process.readAllStandardError()
         else:
-            self.status_label.setText(f"{item.text()} failed (exit code {result.returncode})")
+            data = process.readAllStandardOutput()
+        text = bytes(data).decode(errors="replace")
+        for line in text.splitlines():
+            if line.strip():
+                self.log.log(f"[{name}] {line}", level)
+
+    def on_finished(self, process, name, code):
+        self.forget(process)
+        if code == 0:
+            self.log.log(f"{name} closed", "success")
+            if not self.processes:
+                self.status_label.set("success", f"{name} finished")
+        else:
+            self.log.log(f"{name} exited with code {code}", "error")
+            self.status_label.set("error", f"{name} failed (exit code {code})")
+            return
+        self.update_running_status()
+
+    def on_error(self, process, name, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.forget(process)
+            self.log.log(f"Could not start {name}", "error")
+            self.status_label.set("error", f"Could not start {name}")
+
+    def forget(self, process):
+        if process in self.processes:
+            self.processes.remove(process)
+        process.deleteLater()
+
+    def update_running_status(self):
+        count = len(self.processes)
+        if count:
+            plural = "utility" if count == 1 else "utilities"
+            self.status_label.set("busy", f"{count} {plural} running")
 
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    theme.apply(app)
 
     window = Window()
     window.show()

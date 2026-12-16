@@ -68,17 +68,19 @@ MARGIN = 24
 _ICONS = {
     "chevron_right": "M6 4 L10 8 L6 12",
     "chevron_down": "M4 6 L8 10 L12 6",
+    "check": "M3.5 8.5 L6.5 11.5 L12.5 4.5",
 }
 
 
-def _icon_path(name):
+def _icon_path(name, color=None):
     """Write a small themed SVG icon to a temp folder and return its path for stylesheets."""
+    color = color or COLORS["text_muted"]
     folder = Path(tempfile.gettempdir()) / "gamedevtoolbox_icons"
     folder.mkdir(exist_ok=True)
-    path = folder / f"{name}.svg"
+    path = folder / f"{name}_{color.lstrip('#')}.svg"
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
-        f'<path d="{_ICONS[name]}" fill="none" stroke="{COLORS["text_muted"]}" '
+        f'<path d="{_ICONS[name]}" fill="none" stroke="{color}" '
         'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
     )
     if not path.exists() or path.read_text(encoding="utf-8") != svg:
@@ -159,6 +161,30 @@ def stylesheet():
         }}
         QLineEdit[invalid="true"] {{
             border: 1px solid {c["danger"]};
+        }}
+
+        /* ---------- checkboxes ---------- */
+        QCheckBox {{
+            spacing: 8px;
+            background: transparent;
+        }}
+        QCheckBox::indicator {{
+            width: 16px;
+            height: 16px;
+            background: {c["surface_alt"]};
+            border: 1px solid {c["border_strong"]};
+            border-radius: 4px;
+        }}
+        QCheckBox::indicator:hover {{
+            border: 1px solid {c["primary_hover"]};
+        }}
+        QCheckBox::indicator:checked {{
+            background: {c["primary"]};
+            border: 1px solid {c["primary"]};
+            image: url("{_icon_path("check", "#ffffff")}");
+        }}
+        QCheckBox:disabled {{
+            color: {c["text_faint"]};
         }}
 
         /* ---------- lists ---------- */

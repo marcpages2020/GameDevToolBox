@@ -5,7 +5,8 @@ import sys
 from pathlib import Path
 
 # Make the shared theme.py (in the repository root) importable from any subfolder.
-sys.path.insert(0, str(next(p for p in Path(__file__).resolve().parents if (p / "theme.py").exists())))
+_here = Path(__file__).resolve().parent
+sys.path.insert(0, str(next((p for p in _here.parents if (p / "theme.py").exists()), _here)))
 
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import (

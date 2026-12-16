@@ -16,8 +16,12 @@ from PySide6.QtWidgets import (
 
 import theme
 
-ROOT_DIR = Path(__file__).resolve().parent
+# In a PyInstaller build, __file__ points into the temporary unpack folder, so look for
+# the Scripts folder next to the .exe instead. That keeps the scripts editable on disk.
+FROZEN = getattr(sys, "frozen", False)
+ROOT_DIR = Path(sys.executable if FROZEN else __file__).resolve().parent
 SCRIPTS_DIR = ROOT_DIR / "Scripts"
+RUN_SCRIPT_FLAG = "--run-script"
 
 
 def script_info(path):
@@ -82,6 +86,8 @@ class Window(QWidget):
         splitter.setSizes([380, 200])
 
         self.status_label = theme.StatusLabel(f"{self.script_count} utilities available")
+        if not SCRIPTS_DIR.is_dir():
+            self.status_label.set("warning", f"Scripts folder not found: {SCRIPTS_DIR}")
         self.run_button = theme.button("Run", "primary")
         self.run_button.clicked.connect(self.run_selected_script)
 
@@ -101,6 +107,8 @@ class Window(QWidget):
 
         Returns the number of scripts added, including those in subfolders.
         """
+        if not directory.is_dir():
+            return 0
         entries = [p for p in directory.iterdir() if not p.name.startswith(("_", "."))]
         folders = sorted((p for p in entries if p.is_dir()), key=lambda p: p.name.lower())
         scripts = sorted(
@@ -207,7 +215,11 @@ class Window(QWidget):
         process.errorOccurred.connect(lambda error: self.on_error(process, name, error))
 
         self.processes.append(process)
-        process.start(sys.executable, [str(path)])
+        if FROZEN:
+            # The bundled exe has no separate python.exe: it runs the script itself.
+            process.start(sys.executable, [RUN_SCRIPT_FLAG, str(path)])
+        else:
+            process.start(sys.executable, [str(path)])
         self.log.log(f"Launched {name}")
         self.update_running_status()
 
@@ -251,7 +263,50 @@ class Window(QWidget):
             self.status_label.set("busy", f"{count} {plural} running")
 
 
+def _attach_std_streams():
+    """A windowed PyInstaller exe starts with sys.stdout/stderr set to None.
+
+    Reconnect them to the pipes the launcher gave this process, so print() works and
+    tracebacks show up in the launcher's Output panel.
+    """
+    if sys.platform != "win32":
+        return
+    import ctypes
+    import msvcrt
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetStdHandle.restype = ctypes.c_void_p
+    for name, handle_id in (("stdout", -11), ("stderr", -12)):
+        if getattr(sys, name) is not None:
+            continue
+        handle = kernel32.GetStdHandle(handle_id)
+        stream = None
+        if handle and handle != ctypes.c_void_p(-1).value:
+            try:
+                fd = msvcrt.open_osfhandle(handle, os.O_WRONLY)
+                stream = open(fd, "w", encoding="utf-8", errors="replace", buffering=1)
+            except OSError:
+                stream = None
+        setattr(sys, name, stream or open(os.devnull, "w"))
+
+
+def run_script(path):
+    """Run a toolbox script inside this process (used by the bundled exe)."""
+    import runpy
+
+    _attach_std_streams()
+    path = Path(path).resolve()
+    sys.argv = [str(path)]
+    sys.path.insert(0, str(path.parent))
+    os.chdir(path.parent)
+    runpy.run_path(str(path), run_name="__main__")
+
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == RUN_SCRIPT_FLAG:
+        run_script(sys.argv[2])
+        sys.exit(0)
+
     app = QApplication(sys.argv)
     theme.apply(app)
 

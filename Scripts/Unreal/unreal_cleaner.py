@@ -1,16 +1,20 @@
 """Delete generated Unreal project folders (Binaries, Intermediate, Saved/...)."""
 
 from pathlib import Path
+import os
+import re
 import shutil
 import sys
 
 # Make the shared theme.py (in the repository root) importable from any subfolder.
-sys.path.insert(0, str(next(p for p in Path(__file__).resolve().parents if (p / "theme.py").exists())))
+_here = Path(__file__).resolve().parent
+sys.path.insert(0, str(next((p for p in _here.parents if (p / "theme.py").exists()), _here)))
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QProcess, QSettings, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QFileDialog,
     QLineEdit,
     QListWidget,
@@ -28,6 +32,30 @@ paths_to_clean = ["Binaries", "Build", "Intermediate", "Saved/Autosaves", "Saved
 def is_safe_relative(relative_path):
     path = Path(relative_path)
     return not (path.is_absolute() or ".." in path.parts or relative_path in ("", "."))
+
+
+def find_version_selector():
+    """Locate UnrealVersionSelector.exe, the tool behind "Generate Visual Studio project files"."""
+    if sys.platform == "win32":
+        import winreg
+
+        # The .uproject right-click command registered by the Epic Games Launcher.
+        try:
+            command = winreg.QueryValue(winreg.HKEY_CLASSES_ROOT, r"Unreal.ProjectFile\shell\rungenproj\command")
+        except OSError:
+            command = ""
+        match = re.match(r'\s*"([^"]+)"|\s*(\S+)', command)
+        if match:
+            exe = Path(match.group(1) or match.group(2))
+            if exe.is_file():
+                return exe
+
+    for root in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles")):
+        if root:
+            exe = Path(root) / "Epic Games/Launcher/Engine/Binaries/Win64/UnrealVersionSelector.exe"
+            if exe.is_file():
+                return exe
+    return None
 
 
 class Window(QWidget):
@@ -94,14 +122,19 @@ class Window(QWidget):
 
         # Actions
         self.status_label = theme.StatusLabel()
-        clean_button = theme.button("Clean project", "danger")
-        clean_button.clicked.connect(self.clean_project)
+        self.generate_checkbox = QCheckBox("Generate Visual Studio project files")
+        self.generate_checkbox.setToolTip("After cleaning, regenerate the .sln like right-clicking the .uproject does")
+        self.generate_checkbox.setChecked(self.settings.value("generate_project_files", False, type=bool))
+        self.generate_checkbox.toggled.connect(lambda checked: self.settings.setValue("generate_project_files", checked))
+        self.clean_button = theme.button("Clean project", "danger")
+        self.clean_button.clicked.connect(self.clean_project)
+        self.generate_process = None
 
         layout.addWidget(theme.Header("Unreal Cleaner", "Remove generated folders to shrink a project or force a clean rebuild."))
         layout.addWidget(folder_card)
         layout.addWidget(paths_card, 3)
         layout.addWidget(output_card, 2)
-        layout.addLayout(theme.row(self.status_label, None, clean_button))
+        layout.addLayout(theme.row(self.status_label, None, self.generate_checkbox, self.clean_button))
 
         self.on_folder_changed(self.folder_edit.text())
 
@@ -205,6 +238,8 @@ class Window(QWidget):
         if not targets:
             self.status_label.set("success", "Nothing to clean.")
             self.log.log("None of the listed folders exist. Project is already clean.", "success")
+            if self.generate_checkbox.isChecked():
+                self.generate_project_files(resolved_project_root)
             return
 
         listing = "\n".join(f"  •  {relative}" for relative, _ in targets)
@@ -237,6 +272,55 @@ class Window(QWidget):
             self.status_label.set("warning", f"Deleted {deleted} item(s), {failed} failed")
         else:
             self.status_label.set("success", f"Deleted {deleted} item(s)")
+
+        if self.generate_checkbox.isChecked():
+            self.generate_project_files(resolved_project_root)
+
+    # ---------------------------------------------------------------- project files
+
+    def generate_project_files(self, project_root):
+        projects = sorted(project_root.glob("*.uproject"))
+        if not projects:
+            self.log.log("Skipped project file generation: no .uproject found.", "warning")
+            return
+
+        selector = find_version_selector()
+        if selector is None:
+            self.log.log("Could not find UnrealVersionSelector.exe. Is the Epic Games Launcher installed?", "error")
+            self.status_label.set("error", "Project file generation failed")
+            return
+
+        uproject = projects[0]
+        self.log.log(f"Generating Visual Studio project files for {uproject.name}...")
+        self.status_label.set("busy", "Generating project files...")
+        self.clean_button.setEnabled(False)
+
+        process = QProcess(self)
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        process.finished.connect(self.on_generate_finished)
+        process.errorOccurred.connect(self.on_generate_error)
+        self.generate_process = process
+        process.start(str(selector), ["/projectfiles", str(uproject)])
+
+    def on_generate_finished(self, exit_code, _exit_status):
+        output = bytes(self.generate_process.readAll()).decode(errors="replace").strip()
+        for line in output.splitlines():
+            self.log.log(line)
+        if exit_code == 0:
+            self.log.log("Visual Studio project files generated.", "success")
+            self.status_label.set("success", "Project files generated")
+        else:
+            self.log.log(f"Project file generation failed (exit code {exit_code}).", "error")
+            self.status_label.set("error", "Project file generation failed")
+        self.clean_button.setEnabled(True)
+        self.generate_process = None
+
+    def on_generate_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.log.log(f"Could not start UnrealVersionSelector: {self.generate_process.errorString()}", "error")
+            self.status_label.set("error", "Project file generation failed")
+            self.clean_button.setEnabled(True)
+            self.generate_process = None
 
 
 if __name__ == "__main__":
